@@ -33,10 +33,19 @@
 #include "widgets.h"
 
 #define APP_NAME    "ApolloRadio"
-#define APP_VERSION "1.0"
-#define APP_DATE    "28.11.2026"
+#define APP_VERSION "1.1"
+#define APP_DATE    "30.11.2026"
 
 static const char version[] = "$VER: " APP_NAME " " APP_VERSION " (" APP_DATE ")";
+
+/* Main task (GUI) stack, whatever the launcher gave: libnix's swapstack.o swaps
+ * to __stack bytes at startup when the current stack is smaller (a Shell start
+ * gets the Shell's stack, often 4 KB; the icon gives 32 KB). Nothing else
+ * references swapstack.o, so pull it in explicitly. The player and download
+ * processes have their own NP_StackSize. */
+unsigned long __stack = 65536;
+extern void __StackSwap(void);
+static void (*const pullStackSwap)(void) __attribute__((used)) = __StackSwap;
 
 #define CACHE_PATH     "PROGDIR:ApolloRadio.stations"
 #define SETTINGS_DIR   "ENVARC:ApolloRadio"
@@ -317,8 +326,8 @@ static void update_lcd(void)
             sprintf(G.lcd2, "Fetching the station directory from radio-browser.info - favourites and recent stations work meanwhile");
         else
             sprintf(G.lcd2, "Welcome aboard! %s stations at your fingertips - search, then double-click a station to tune in", a);
-        str_copy(G.lcd3, arne_is_paula() ? "Apollo 68080  *  Paula 8-bit  *  AMMX MP3  *  AmiSSL"
-                                           : "Apollo 68080  *  SAGA Arne 16-bit  *  AMMX MP3  *  AmiSSL", sizeof(G.lcd3));
+        str_copy(G.lcd3, arne_is_paula() ? "Apollo 68080  *  Paula 8-bit  *  MP3 + AAC  *  AmiSSL"
+                                           : "Apollo 68080  *  SAGA Arne 16-bit  *  MP3 + AAC  *  AmiSSL", sizeof(G.lcd3));
     } else {
         str_copy(G.lcd1, ST_NAME(cur), sizeof(G.lcd1));
         switch (G.playing ? pi->state : PS_IDLE) {
@@ -353,8 +362,8 @@ static void update_lcd(void)
             break;
         }
         if (G.playing && pi->state == PS_PLAYING && pi->frequency) {
-            sprintf(G.lcd3, "%sMP3 L%ld  *  %ld kbps  *  %ld.%ld kHz  *  %s  *  buffer %ld%%", G.testMode,
-                    (long)pi->layer, (long)pi->bitrate,
+            sprintf(G.lcd3, "%s%s  *  %ld kbps  *  %ld.%ld kHz  *  %s  *  buffer %ld%%", G.testMode,
+                    pi->format, (long)pi->bitrate,
                     (long)(pi->frequency / 1000), (long)((pi->frequency % 1000) / 100),
                     pi->channels >= 2 ? "Stereo" : "Mono", (long)pi->bufferPct);
         } else {
@@ -618,11 +627,14 @@ static void show_about(void)
     MUI_Request(G.app, G.win, 0, (STRPTR)"About " APP_NAME, (STRPTR)"*_Groovy!",
                 (STRPTR)"\33c\33b" APP_NAME " " APP_VERSION "\33n (" APP_DATE ")\n\n"
                 "Internet radio for the Apollo 68080\n\n"
-                "Station directory: radio-browser.info (%s MP3 stations)\n"
+                "Station directory: radio-browser.info (%s MP3 and AAC stations)\n"
                 "MP3 decoding: MPEGDEC by Stephane Tavenard, built in\n"
+                "AAC decoding: FAAD2, built in.\n"
+                "Code from FAAD2 is copyright (c) Nero AG, www.nero.com\n"
                 "Audio: %s\n"
                 "HTTPS: AmiSSL    GUI: MUI\n\n"
-                "Amiga port of the RadioStreamer Android app.",
+                "Amiga port of the RadioStreamer Android app.\n"
+                "Free software under the GNU GPL 3 or later.",
                 (ULONG)a, (ULONG)(arne_is_paula() ? "Paula, 8-bit stereo DMA" : "SAGA Arne, 16-bit stereo DMA"));
 }
 
@@ -712,6 +724,14 @@ HOOKPROTONH(rx_play_func, LONG, Object *app, IPTR *args)
         if (G.db) {
             src = G.db->items;
             n = G.db->count;
+        }
+        if (!str_nicmp(name, "http://", 7) || !str_nicmp(name, "https://", 8)) {
+            for (i = 0; i < n; i++)            /* PLAY <stream URL>: that exact station */
+                if (!strcmp(ST_URL(src[i]), name)) {
+                    play_station(src[i]);
+                    return 0;
+                }
+            return 5;
         }
         for (i = 0; i < n; i++)
             if (str_istr(ST_NAME(src[i]), name)) {

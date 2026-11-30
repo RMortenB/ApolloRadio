@@ -2,7 +2,7 @@
  * ApolloRadio - streaming player process.
  *
  * Runs as its own process: connects (HTTP/HTTPS), strips ICY metadata,
- * decodes MP3 with the built-in MPEGDEC decoder and plays through SAGA Arne. The GUI
+ * decodes MP3 (built-in MPEGDEC) or AAC (built-in FAAD2) and plays through SAGA Arne or Paula. The GUI
  * talks to it with fire-and-forget messages and polls a shared status
  * block.
  */
@@ -27,6 +27,7 @@ typedef struct PlayerInfo {
     LONG  frequency;      /* Hz */
     LONG  channels;
     LONG  layer;
+    char  format[16];     /* "MP3 L3", "AAC", "HE-AAC", "HE-AACv2" */
     ULONG serial;         /* serial passed to player_play() */
     char  title[256];     /* ICY StreamTitle (Latin-1) */
     char  icyName[128];

@@ -22,8 +22,10 @@ static const char *const servers[] = {
     NULL
 };
 
-/* MP3 only: that is what the built-in decoder handles. */
-#define LIST_QUERY "/json/stations/search?codec=MP3&hidebroken=true&order=votes&reverse=true&limit=100000"
+/* The codecs the built-in decoders handle: MP3 (MPEGDEC), AAC and HE-AAC (FAAD2;
+ * Radio Browser calls HE-AAC "AAC+"). One query each, into the same list. */
+#define LIST_QUERY "/json/stations/search?codec=%s&hidebroken=true&order=votes&reverse=true&limit=100000"
+static const char *const codecs[] = { "MP3", "AAC", "AAC%2B", NULL };
 
 #define READ_CHUNK  65536
 #define FIELD_MAX   1024
@@ -250,7 +252,9 @@ static LONG key_to_field(const char *k)
     case 'u': if (!strcmp(k, "url_resolved")) return SF_URL;
               if (!strcmp(k, "url")) return 100;
               break;
-    case 'h': if (!strcmp(k, "homepage")) return SF_HOMEPAGE; break;
+    case 'h': if (!strcmp(k, "homepage")) return SF_HOMEPAGE;
+              if (!strcmp(k, "hls")) return 103;
+              break;
     case 'c': if (!strcmp(k, "country")) return SF_COUNTRY;
               if (!strcmp(k, "countrycode")) return SF_CC;
               if (!strcmp(k, "codec")) return SF_CODEC;
@@ -265,7 +269,7 @@ static LONG key_to_field(const char *k)
 
 static BOOL parse_station(JR *r, ParseBuf *pb, StationDB *db)
 {
-    LONG i, bitrate = 0, votes = 0;
+    LONG i, bitrate = 0, votes = 0, hls = 0;
     const char *fields[SF_COUNT];
     int c;
 
@@ -301,6 +305,8 @@ static BOOL parse_station(JR *r, ParseBuf *pb, StationDB *db)
             bitrate = jr_int(r);
         else if (f == 102)
             votes = jr_int(r);
+        else if (f == 103)
+            hls = jr_int(r);
         else if (f >= 0 && c == '"') {
             char *dst = f == 100 ? pb->url : pb->raw[f];
             r->pos++;
@@ -324,34 +330,37 @@ static BOOL parse_station(JR *r, ParseBuf *pb, StationDB *db)
     }
     if (!pb->conv[SF_UUID][0] || !pb->conv[SF_NAME][0] || !pb->conv[SF_URL][0])
         return TRUE; /* skip junk entry */
+    if (hls || (str_len(pb->conv[SF_URL]) > 5 &&
+        !str_nicmp(pb->conv[SF_URL] + str_len(pb->conv[SF_URL]) - 5, ".m3u8", 5)))
+        return TRUE; /* HLS (mostly AAC broadcasters): the player can't play it */
     if (!db_add(db, fields, bitrate, votes))
         return FALSE;
     return TRUE;
 }
 
-static StationDB *download_from(const char *server)
+/* Adds one codec's stations from server to db. */
+static BOOL download_codec(const char *server, const char *codec, StationDB *db, LONG doneBytes)
 {
     char url[256];
     HttpResp resp;
     JR r;
     ParseBuf *pb;
-    StationDB *db = NULL;
     BOOL ok = FALSE;
 
     memset(&r, 0, sizeof(r));
-    sprintf(url, "http://%s" LIST_QUERY, server);
+    r.total = doneBytes;
+    sprintf(url, "http://%s" LIST_QUERY, server, codec);
     r.c = http_get(url, NULL, &resp, 20000);
     if (!r.c)
-        return NULL;
+        return FALSE;
 
     ObtainSemaphore(&sem);
-    st.totalBytes = resp.contentLength;
+    st.totalBytes = resp.contentLength >= 0 ? doneBytes + resp.contentLength : -1;
     ReleaseSemaphore(&sem);
 
     r.buf = AllocVec(READ_CHUNK, MEMF_ANY);
     pb = AllocVec(sizeof(ParseBuf), MEMF_ANY);
-    db = db_new();
-    if (!r.buf || !pb || !db)
+    if (!r.buf || !pb)
         goto out;
 
     if (jr_skip_ws(&r) != '[') {
@@ -388,9 +397,24 @@ out:
     if (pb)
         FreeVec(pb);
     net_close(r.c);
-    if (!ok && db) {
-        db_free(db);
-        db = NULL;
+    return ok;
+}
+
+static StationDB *download_from(const char *server)
+{
+    StationDB *db = db_new();
+    LONG i;
+    if (!db)
+        return NULL;
+    for (i = 0; codecs[i]; i++) {
+        LONG done;
+        ObtainSemaphore(&sem);
+        done = st.bytes;
+        ReleaseSemaphore(&sem);
+        if (!download_codec(server, codecs[i], db, done) || dlAbort) {
+            db_free(db);
+            return NULL;
+        }
     }
     return db;
 }

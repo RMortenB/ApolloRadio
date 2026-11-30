@@ -1,7 +1,7 @@
 /*
  * ApolloRadio - streaming player process.
  *
- *   socket --> ICY demux --> ring buffer --> MPEGDEC (built in) --> SAGA Arne DMA
+ *   socket --> ICY demux --> ring buffer --> MPEGDEC or FAAD2 (built in) --> Arne / Paula
  *
  * Everything runs in one process driven by WaitSelect(): the socket and
  * the command port are waited on together with a short timeout that keeps
@@ -23,6 +23,7 @@
 #include "net.h"
 #include "util.h"
 #include "arne.h"
+#include "aacdec.h"
 
 struct Device  *TimerBase = NULL;
 
@@ -41,6 +42,8 @@ struct Device  *TimerBase = NULL;
 #define CONNECT_TIMEOUT 15000
 #define STALL_TIMEOUT   15000
 #define MAX_RETRIES     4
+#define AAC_BUFSIZE     (4 * AAC_MAX_FRAME)   /* linear input buffer for FAAD2 */
+#define AAC_SYNC_LIMIT  65536                 /* bytes searched for the first ADTS header */
 
 enum { PCMD_PLAY = 1, PCMD_STOP, PCMD_QUIT };
 
@@ -67,12 +70,35 @@ static BYTE  syncSig = -1;
 static struct timerequest *timerReq;
 static char  initError[160];
 
-/* Test switch (freeze bisect): APOLLORADIO_FILE=<path> plays that MP3 in an
+/* Test switch (freeze bisect): APOLLORADIO_FILE=<path> plays that MP3 (or .aac: AAC ADTS) in an
  * endless loop for every PLAY, with no networking at all: the player never
  * opens bsdsocket.library and waits on timer.device instead of WaitSelect();
  * the GUI then makes no click reports or directory downloads either. */
 static BOOL  fileMode;
 static char  filePath[256];
+/* Test switch: APOLLORADIO_DUMP=<path> writes the stream bytes the decoder reads
+ * (MP3) or the ADTS frames given to FAAD2 (AAC) to <path>.in and the decoded PCM
+ * to <path>.pcm (16-bit big-endian stereo), for the first stream played. */
+static char  dumpPath[200];
+static BPTR  dumpIn, dumpOut;
+
+static BOOL dump_open(void)
+{
+    char nm[210];
+    if (!dumpPath[0])
+        return FALSE;
+    if (!dumpIn) {
+        sprintf(nm, "%s.in", dumpPath);
+        dumpIn = Open((STRPTR)nm, MODE_NEWFILE);
+        sprintf(nm, "%s.pcm", dumpPath);
+        dumpOut = Open((STRPTR)nm, MODE_NEWFILE);
+        if (!dumpIn || !dumpOut) {
+            dumpPath[0] = 0;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
 static struct MsgPort *waitPort;      /* player process: timer.device waits in file mode */
 static struct timerequest *waitReq;
 
@@ -100,6 +126,11 @@ static struct {
     char    meta[16 * 255 + 1];
     /* decoder */
     MPEGDEC_STREAM *mps;
+    BOOL    aac;                  /* this stream is AAC (ADTS): FAAD2 instead of MPEGDEC */
+    AacDec *aacd;
+    UBYTE  *abuf;                 /* AAC_BUFSIZE: FAAD2 reads whole frames from here */
+    LONG    aPos, aLen;
+    ULONG   aBytes, aFrames;      /* for the bitrate shown */
     BOOL    decEOF;
     INT16   pcmL[MPEGDEC_PCM_SIZE], pcmR[MPEGDEC_PCM_SIZE];
     WORD    pcmOut[MPEGDEC_PCM_SIZE * 2 * 2];
@@ -166,6 +197,7 @@ static void clear_stream_info(void)
     S.info.title[0] = 0;
     S.info.icyName[0] = 0;
     S.info.bitrate = S.info.frequency = S.info.channels = S.info.layer = 0;
+    S.info.format[0] = 0;
     S.info.bufferPct = 0;
     S.changes++;
     ReleaseSemaphore(&S.sem);
@@ -325,7 +357,10 @@ static void bs_close(INT32 handle) { (void)handle; }
 static INT32 bs_read(INT32 handle, void *buf, INT32 n)
 {
     (void)handle;
-    return ring_read(buf, n);
+    n = ring_read(buf, n);
+    if (n > 0 && dump_open())
+        Write(dumpIn, buf, n);
+    return n;
 }
 static int bs_seek(INT32 handle, INT32 pos)
 {
@@ -334,6 +369,144 @@ static int bs_seek(INT32 handle, INT32 pos)
     return 1; /* live streams cannot seek */
 }
 static MPEGDEC_ACCESS bsAccess = { bs_open, bs_close, bs_read, bs_seek };
+
+/* AAC: tops up the linear input buffer from the ring. */
+static void aac_fill(void)
+{
+    if (P.aPos > 0) {
+        if (P.aLen > P.aPos)
+            memmove(P.abuf, P.abuf + P.aPos, P.aLen - P.aPos);
+        P.aLen -= P.aPos;
+        P.aPos = 0;
+    }
+    if (P.aLen < AAC_BUFSIZE && P.rAvail > 0)
+        P.aLen += ring_read(P.abuf + P.aLen, AAC_BUFSIZE - P.aLen);
+}
+
+static BOOL aac_decoder_open(void)
+{
+    LONG searched = 0, off;
+    if (!P.abuf && !(P.abuf = AllocVec(AAC_BUFSIZE, MEMF_ANY)))
+        return FALSE;
+    P.aPos = P.aLen = 0;
+    P.aBytes = P.aFrames = 0;
+    P.decEOF = FALSE;
+    for (;;) {   /* find the first ADTS header (the stream starts anywhere) */
+        aac_fill();
+        if (P.aLen < 7)
+            return FALSE;
+        off = aac_find_sync(P.abuf, P.aLen);
+        if (off >= 0) {
+            P.aPos = off;
+            aac_fill();
+            break;
+        }
+        searched += P.aLen - 6;
+        if (searched > AAC_SYNC_LIMIT || (P.rAvail == 0 && P.eof))
+            return FALSE;
+        P.aPos = P.aLen - 6;
+    }
+    /* Paula plays at most ~28 kHz: HE-AAC is then decoded at the core rate
+     * (downsampled SBR), which also halves the QMF synthesis. */
+    P.aacd = aac_open(P.abuf, P.aLen, arne_is_paula());
+    if (!P.aacd)
+        return FALSE;
+    P.freq = aac_rate(P.aacd);
+    ObtainSemaphore(&S.sem);
+    S.info.frequency = P.freq;
+    S.info.channels = aac_channels(P.aacd);
+    S.info.layer = 0;
+    str_copy(S.info.format, "AAC", sizeof(S.info.format));
+    S.changes++;
+    ReleaseSemaphore(&S.sem);
+    return TRUE;
+}
+
+static LONG dec_avail(void);
+
+static LONG aac_decode_into(WORD *out, LONG maxFrames)
+{
+    LONG frames = 0, bad = 0;
+    while (frames + AAC_PCM_FRAMES <= maxFrames) {
+        LONG n, used, flen;
+        if (!P.eof && dec_avail() < DECODE_THRESH)
+            break;
+        if (P.aLen - P.aPos < AAC_MAX_FRAME)
+            aac_fill();
+        if (P.aLen - P.aPos < 7) {
+            P.decEOF = TRUE;
+            break;
+        }
+        /* not at a header (bad data): skip to the next one */
+        if (P.abuf[P.aPos] != 0xff || (P.abuf[P.aPos + 1] & 0xf6) != 0xf0) {
+            LONG off = aac_find_sync(P.abuf + P.aPos, P.aLen - P.aPos);
+            if (off < 0) {
+                P.aPos = P.aLen - 6;
+                if (++bad > 64) { P.decEOF = TRUE; break; }
+                continue;
+            }
+            P.aPos += off;
+            continue;
+        }
+        flen = ((LONG)(P.abuf[P.aPos + 3] & 3) << 11) | ((LONG)P.abuf[P.aPos + 4] << 3) | (P.abuf[P.aPos + 5] >> 5);
+        if (flen > P.aLen - P.aPos) {      /* frame not complete yet */
+            if (P.eof && P.rAvail == 0) { P.decEOF = TRUE; break; }
+            break;
+        }
+        n = aac_decode(P.aacd, P.abuf + P.aPos, P.aLen - P.aPos, &used, out + frames * 2);
+        if (dump_open())
+            Write(dumpIn, P.abuf + P.aPos, used);
+        P.aPos += used;
+        if (n < 0) {
+            if (++bad > 64) {
+                P.decEOF = TRUE;
+                break;
+            }
+            continue;
+        }
+        bad = 0;
+        if (n == 0)
+            continue;
+        frames += n;
+        P.aBytes += used;
+        P.aFrames += n;
+        if (P.aFrames == (ULONG)n || (P.aFrames & 0x7fff) < (ULONG)n) {   /* first frame, then every ~32k */
+            LONG rate = aac_rate(P.aacd);
+            ObtainSemaphore(&S.sem);
+            str_copy(S.info.format, aac_format(P.aacd), sizeof(S.info.format));
+            S.info.frequency = rate;
+            S.info.channels = aac_channels(P.aacd);
+            if (rate > 0 && P.aFrames > 0)
+                S.info.bitrate = (LONG)(((unsigned long long)P.aBytes * 8 * rate / P.aFrames + 500) / 1000);
+            S.changes++;
+            ReleaseSemaphore(&S.sem);
+        }
+    }
+    return frames;
+}
+
+/* Stream bytes not yet decoded: the ring plus, for AAC, the input buffer. */
+static LONG dec_avail(void)
+{
+    return P.rAvail + (P.aac && P.abuf ? P.aLen - P.aPos : 0);
+}
+
+static LONG dec_frequency(void)
+{
+    return P.aac ? (P.aacd ? aac_rate(P.aacd) : 0) : (P.mps ? P.mps->dec_frequency : 0);
+}
+
+static LONG dec_bitrate(void)
+{
+    LONG br;
+    if (P.aac) {
+        ObtainSemaphore(&S.sem);
+        br = S.info.bitrate;
+        ReleaseSemaphore(&S.sem);
+        return br;
+    }
+    return P.mps ? P.mps->bitrate : 0;
+}
 
 static BOOL decoder_open(void)
 {
@@ -359,6 +532,7 @@ static BOOL decoder_open(void)
     S.info.frequency = P.mps->dec_frequency;
     S.info.channels = P.mps->dec_channels;
     S.info.layer = P.mps->layer;
+    sprintf(S.info.format, "MP3 L%ld", (long)P.mps->layer);
     S.changes++;
     ReleaseSemaphore(&S.sem);
     P.freq = P.mps->dec_frequency;
@@ -371,6 +545,16 @@ static void decoder_close(void)
         MPEGDEC_close(P.mps);
         P.mps = NULL;
     }
+    if (P.aacd) {
+        aac_close(P.aacd);
+        P.aacd = NULL;
+    }
+    if (dumpIn) {
+        Close(dumpIn);
+        Close(dumpOut);
+        dumpIn = dumpOut = 0;
+        dumpPath[0] = 0;             /* one dump per run */
+    }
 }
 
 /* Decodes whole frames into an interleaved stereo buffer. */
@@ -378,6 +562,8 @@ static LONG decode_into(WORD *out, LONG maxFrames)
 {
     INT16 *pcm[2];
     LONG frames = 0, bad = 0;
+    if (P.aac)
+        return aac_decode_into(out, maxFrames);
     pcm[0] = P.pcmL;
     pcm[1] = P.pcmR;
 
@@ -469,6 +655,7 @@ static NetConn *open_stream(const char *startUrl, HttpResp *resp)
     char url[1024];
     LONG depth;
     str_copy(url, startUrl, sizeof(url));
+    P.aac = FALSE;
 
     for (depth = 0; depth < 4; depth++) {
         NetConn *c = http_get(url, "Icy-MetaData: 1\r\n", resp, CONNECT_TIMEOUT);
@@ -485,13 +672,17 @@ static NetConn *open_stream(const char *startUrl, HttpResp *resp)
                 return NULL;
             continue;
         }
-        if (strstr(ct, "aac") || strstr(ct, "mp4") || strstr(ct, "m4a")) {
-            str_copy(P.net.error, "This station streams AAC - only MP3 is supported", sizeof(P.net.error));
+        if (strstr(ct, "aac")) {
+            P.aac = TRUE;              /* audio/aac, audio/aacp, audio/x-aac: ADTS */
+            return c;
+        }
+        if (strstr(ct, "mp4") || strstr(ct, "m4a")) {
+            str_copy(P.net.error, "This station streams MP4 - only MP3 and AAC (ADTS) are supported", sizeof(P.net.error));
             net_close(c);
             return NULL;
         }
         if (strstr(ct, "ogg") || strstr(ct, "opus") || strstr(ct, "vorbis") || strstr(ct, "flac")) {
-            str_copy(P.net.error, "This station streams Ogg/FLAC - only MP3 is supported", sizeof(P.net.error));
+            str_copy(P.net.error, "This station streams Ogg/FLAC - only MP3 and AAC are supported", sizeof(P.net.error));
             net_close(c);
             return NULL;
         }
@@ -541,8 +732,9 @@ static LONG pump(LONG prebuf, LONG rebuf)
 
         if (!playing) {
             if (P.rAvail >= need || (P.eof && P.rAvail > 0)) {
-                if (!P.mps && !decoder_open()) {
-                    str_copy(P.net.error, "Not an MP3 stream (decoder could not sync)", sizeof(P.net.error));
+                if (!P.mps && !P.aacd && !(P.aac ? aac_decoder_open() : decoder_open())) {
+                    str_copy(P.net.error, P.aac ? "Not an AAC (ADTS) stream (decoder could not sync)"
+                                                : "Not an MP3 stream (decoder could not sync)", sizeof(P.net.error));
                     result = END_ERROR;
                     break;
                 }
@@ -558,24 +750,26 @@ static LONG pump(LONG prebuf, LONG rebuf)
             LONG queued;
             if (!arne_running())
                 arne_start(P.freq);
-            while (!P.decEOF && arne_queued_ms() < LEAD_MS && (P.eof || P.rAvail >= DECODE_THRESH)) {
+            while (!P.decEOF && arne_queued_ms() < LEAD_MS && (P.eof || dec_avail() >= DECODE_THRESH)) {
                 LONG frames = decode_into(P.pcmOut, MPEGDEC_PCM_SIZE * 2);
                 if (frames <= 0)
                     break;
-                if (P.mps->dec_frequency != P.freq && P.mps->dec_frequency > 0) {
-                    P.freq = P.mps->dec_frequency;
+                if (dec_frequency() != P.freq && dec_frequency() > 0) {
+                    P.freq = dec_frequency();
                     arne_start(P.freq);
                 }
+                if (dumpOut)
+                    Write(dumpOut, P.pcmOut, frames * 4);
                 arne_write(P.pcmOut, frames);
                 P.playedFrames += frames;
             }
             queued = arne_queued_ms();
             if (queued == 0) {
-                if (P.decEOF || (P.eof && P.rAvail == 0)) {
+                if (P.decEOF || (P.eof && dec_avail() == 0)) {
                     result = END_EOF;
                     break;
                 }
-                if (!P.eof && P.rAvail < DECODE_THRESH) {
+                if (!P.eof && dec_avail() < DECODE_THRESH) {
                     playing = FALSE; /* underrun: rebuffer */
                     need = rebuf;
                     set_state(PS_BUFFERING, "Buffering...");
@@ -588,7 +782,7 @@ static LONG pump(LONG prebuf, LONG rebuf)
             lastPctUpdate = now;
             /* playing: seconds of audio in hand, PREBUF_SEC = full meter */
             if (playing) {
-                LONG br = P.mps && P.mps->bitrate > 0 ? P.mps->bitrate : 128;
+                LONG br = dec_bitrate() > 0 ? dec_bitrate() : 128;
                 set_buffer_pct((P.rAvail * 100) / (br * 125 * PREBUF_SEC));
             } else
                 set_buffer_pct((P.rAvail * 100) / need);
@@ -686,6 +880,7 @@ static void play_file(void)
     P.metaInt = 0;
     P.playedFrames = 0;
     P.net.error[0] = 0;
+    P.aac = ends_with(filePath, ".aac");
     end = pump(32768, 32768);
     if (end == END_ERROR)
         set_state(PS_ERROR, P.net.error[0] ? P.net.error : "Could not play the file");
@@ -868,6 +1063,8 @@ static void player_entry(void)
     }
     if (P.ring)
         FreeVec(P.ring);
+    if (P.abuf)
+        FreeVec(P.abuf);
     Forbid();
     Signal(mainTask, 1UL << syncSig);
 }
@@ -885,6 +1082,8 @@ BOOL player_start(void)
     InitSemaphore(&S.sem);
     mainTask = FindTask(NULL);
     fileMode = GetVar((STRPTR)"APOLLORADIO_FILE", (STRPTR)filePath, sizeof(filePath), 0) > 0;
+    if (GetVar((STRPTR)"APOLLORADIO_DUMP", (STRPTR)dumpPath, sizeof(dumpPath), 0) <= 0)
+        dumpPath[0] = 0;
 
     if (!arne_present()) {
         str_copy(initError, "ApolloRadio needs an Apollo 68080", sizeof(initError));
@@ -915,7 +1114,7 @@ BOOL player_start(void)
     proc = CreateNewProcTags(NP_Entry, (ULONG)player_entry,
                              NP_Name, (ULONG)"ApolloRadio Player",
                              NP_Priority, 2,
-                             NP_StackSize, 32768,
+                             NP_StackSize, 98304,   /* FAAD2's PS decoder keeps ~39 KB on the stack */
                              TAG_DONE);
     if (!proc) {
         str_copy(initError, "Could not start player process", sizeof(initError));
