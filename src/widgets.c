@@ -1202,7 +1202,7 @@ struct VListData {
 
 static void vl_layout(Object *obj, struct VListData *d)
 {
-    LONG w = _mwidth(obj), cw = _font(obj)->tf_XSize, fixedR, rest, x;
+    LONG w = _mwidth(obj), cw = _font(obj)->tf_XSize, kbps, fixedR, rest, x;
     d->rowH = _font(obj)->tf_YSize + 3;
     d->headH = _font(obj)->tf_YSize + 5;
     d->visRows = (_mheight(obj) - d->headH) / d->rowH;
@@ -1212,14 +1212,15 @@ static void vl_layout(Object *obj, struct VListData *d)
     d->colX[VCOL_MARK] = 0;
     x += d->rowH * 2 + 2;
     d->colX[VCOL_NAME] = x;
-    fixedR = cw * 6 + cw * 10;           /* kbps + votes */
+    kbps = cw * 6 + 12;                  /* 12: room for the sort triangle beside the title */
+    fixedR = kbps + cw * 10;             /* kbps + votes */
     rest = w - x - fixedR;
     if (rest < 30)
         rest = 30;
     d->colX[VCOL_COUNTRY] = x + rest * 42 / 100;
     d->colX[VCOL_TAGS] = x + rest * 60 / 100;
     d->colX[VCOL_KBPS] = x + rest;
-    d->colX[VCOL_VOTES] = d->colX[VCOL_KBPS] + cw * 6;
+    d->colX[VCOL_VOTES] = d->colX[VCOL_KBPS] + kbps;
     d->colX[VCOL_COUNT] = w;
 }
 
