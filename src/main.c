@@ -31,10 +31,7 @@
 #include "arne.h"
 #include "dl.h"
 #include "widgets.h"
-
-#define APP_NAME    "ApolloRadio"
-#define APP_VERSION "1.1"
-#define APP_DATE    "30.11.2026"
+#include "version.h"
 
 static const char version[] = "$VER: " APP_NAME " " APP_VERSION " (" APP_DATE ")";
 
@@ -261,8 +258,8 @@ static void update_status(void)
     if (ds.state == DL_RUNNING) {
         LONG pct;
         fmt_thousands(a, ds.stations);
-        sprintf(G.status, "Downloading station directory from %s: %s stations, %ld.%ld MB",
-                ds.server, a, (long)(ds.bytes / 1048576), (long)((ds.bytes % 1048576) * 10 / 1048576));
+        sprintf(G.status, "Downloading: %s stations, %ld.%ld MB  -  from %s",
+                a, (long)(ds.bytes / 1048576), (long)((ds.bytes % 1048576) * 10 / 1048576), ds.server);
         pct = G.expectedStations > 0 ? (ds.stations * 100) / G.expectedStations : 0;
         if (pct > 99)
             pct = 99;

@@ -34,12 +34,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "util.h"
+#include "version.h"
 
 #define E_WOULDBLOCK 35
 #define E_INPROGRESS 36
 #define E_INTR       4
 
-#define USER_AGENT "ApolloRadio/1.0 (AmigaOS; Apollo 68080)"
+#define USER_AGENT APP_NAME "/" APP_VERSION " (AmigaOS; Apollo 68080)"
 
 NetCtx *net_ctx(void)
 {
