@@ -31,10 +31,7 @@
 #include "arne.h"
 #include "dl.h"
 #include "widgets.h"
-
-#define APP_NAME    "ApolloRadio"
-#define APP_VERSION "1.1"
-#define APP_DATE    "30.11.2026"
+#include "version.h"
 
 static const char version[] = "$VER: " APP_NAME " " APP_VERSION " (" APP_DATE ")";
 
