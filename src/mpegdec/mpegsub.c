@@ -54,6 +54,41 @@
 
 
 #include "mpegsubb.h"
+#include <exec/execbase.h>
+extern struct ExecBase *SysBase;
+
+/* 1 on V4 cores from 12969 on ($DFF3EA > 12900): the 64-bit AMMX set (LOAD/STORE, PCMP, TRANS,
+   VPERM, ...) is gone there and its opcodes are reused, so the decoder takes the kernels that
+   don't use it: the MAC window, dct32 and alias reduction (MPEGSUB_mac), the integer MS stereo
+   (MPEGL3A-080.s reads MPEGDEC_v12) and the IMDCT on the 128-bit registers (MPEGIMDA-v12.s).
+   0 on older V4 cores and on the V2. */
+int MPEGDEC_v12 = 0;
+int MPEGSUB_mac = 0;
+
+#define V12_MIN_CORE 12901 /* new AMMX/FPU encodings */
+
+static MPA_COLD UWORD core_rev( void )
+{
+   if( !(SysBase->AttnFlags & (1 << 10)) ) return 0; /* AFB_68080 */
+   return *(volatile UWORD *)0xDFF3EA; /* the V2 reads 0 */
+}
+
+/* macw_dew[p] row j: w[j][(i + p) & 15], i = 0..31. Sample m of row j meets w[(m - start) & 15]:
+   with off = (-start) & 15 that's word off + m of the row, read from macw_dew[off & 1] at word
+   (off & ~1) + m, so the move.l pairs stay 4-aligned. Word-mode MAC: movec returns the exact sum
+   of s*w (mod 2^32, as the AMMX code), asr.l #(scaled_shift - 1) gives window_band's result. */
+#define MAC_OK( m ) ( (m)->w_width == 16 && (m)->freq_div == 1 && (m)->scaled_shift >= 1 )
+static MPA_COLD void mac_table( MPEGSUB *mpegsub )
+{
+   INT16 j, i, p;
+
+   for( p = 0; p < 2; p++ ) {
+      for( j = 0; j < MPA_SBLIMIT; j++ )
+         for( i = 0; i < 32; i++ )
+            mpegsub->macw_dew[ p ][ j * 32 + i ] = mpegsub->scaled_dewindow[ j * 16 + ((i + p) & 15) ];
+      for( i = 0; i < 32; i++ ) mpegsub->macw_dew[ p ][ MPA_SBLIMIT * 32 + i ] = 0;
+   }
+}
 
 
 
@@ -137,9 +172,17 @@ INT16 MPEGSUB_synthesis( MPEGSUB *mpegsub,
    }
 
 //   MPEGSUBB_filter_band( bandPtr, buf0, buf1 );
+   if( MPEGSUB_mac && mpegsub->freq_div == 1 )
+      MPEGSUBB_filter_band_mac( bandPtr, buf0, buf1 ); // V4 MAC dct32
+   else
    MPEGSUBB_filter_band( bandPtr, buf0, buf1, mpegsub->freq_div ); // #6
 
 //   MPEGSUBB_window_band( buf_ptr, samples, b_offset );
+   if( MPEGSUB_mac && MAC_OK( mpegsub ) )
+   { INT16 off = -b_offset & 15; // start = b_offset & 15 (w_begin 0)
+      MPEGSUBB_window_mac( buf_ptr, samples, &mpegsub->macw_dew[ off & 1 ][ off & ~1 ],
+                           mpegsub->scaled_shift - 1 ); }
+   else
    MPEGSUBB_window_band( buf_ptr, samples, mpegsub->scaled_dewindow /* #7 */, b_offset,
                          mpegsub->w_begin, mpegsub->w_width, mpegsub->freq_div,
                          mpegsub->scaled_shift /* #7 */ ); // #6
@@ -201,6 +244,7 @@ MPA_COLD int MPEGSUB_scale( MPEGSUB *mpegsub, INT32 scale_percent ) {
       for( i=0; i<MPA_HANNING_SIZE; i++ ) {
          mpegsub->scaled_dewindow[ i ] = (MPEGTAB_DEW_TYPE)(((INT32)MPT_dewindow[ i ] * c)>>14);
       }
+      mac_table( mpegsub );
    }
    mpegsub->scale_percent = scale_percent;
    return 0;
@@ -226,6 +270,7 @@ MPA_COLD MPEGSUB *MPEGSUB_open( void )
 
    mpegsub = (MPEGSUB *)malloc( sizeof(MPEGSUB) );
    if( !mpegsub ) return NULL;
+   if( core_rev() >= V12_MIN_CORE ) { MPEGDEC_v12 = 1; MPEGSUB_mac = 1; } /* no AMMX fallback there */
    (void)MPEGSUB_reset( mpegsub );
    mpegsub->scale_percent = 0; // #7
    MPEGSUB_scale( mpegsub, 100 ); // #7

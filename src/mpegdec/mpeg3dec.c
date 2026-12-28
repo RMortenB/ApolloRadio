@@ -524,7 +524,7 @@ static INT16 MPEG3_get_nul_pos( MPA_STREAM *mps, INT16 *is, INT16 gr, INT16 ch )
 // #10 End
 
 
-static INT32 *pow_4_3_pre = NULL; // ApolloRadio: pow_4_3 >> exponent (MPEGL3A-080.s)
+static INT32 *pow_4_3_pre = NULL; // ApolloRadio: pow_4_3 >> (exponent - 1) (MPEGL3A-080.s)
 
 MPA_TAB static const INT16 pretab[ 22 ] = {0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,2,2,3,3,3,2,0};
 
@@ -546,7 +546,11 @@ MPA_COLD __attribute__((noinline)) static int MPEG3_dequant_init( POW_TYPE **pow
    }
    pow_4_3_pre = (POW_TYPE *)malloc( 8192 * 4 * sizeof(POW_TYPE) );
    if( !pow_4_3_pre ) { free( pow_4_3 ); return MPEGDEC_ERR_MEM; } // no leak on the retry
-   for( i=0; i<8192 * 4; i++ ) pow_4_3_pre[ i ] = pow_4_3[ i ] >> (MPT_pow_4_3[ i & (8192-1) ] & 0xFF);
+   for( i=0; i<8192 * 4; i++ ) { // one bit more than the result: MPEG3A_dequant rounds (unsigned)
+      UINT32 p = (UINT32)pow_4_3[ i ];
+      int e = MPT_pow_4_3[ i & (8192-1) ] & 0xFF;
+      pow_4_3_pre[ i ] = (POW_TYPE)( e ? p >> (e - 1) : p << 1 );
+   }
    *pow_4_3_p = pow_4_3;
    return MPEGDEC_ERR_NONE;
 }
@@ -748,7 +752,7 @@ static INT16 MPEG3_dequantize_samples( MPA_STREAM *mps, INT16 *is,
 // #9 INT32 -> INT16 for ST_TYPE
 #define ST_TYPE INT16
 #define ST_BITS 14
-#define ST_MULT( a, b ) (((ST_TYPE)(a) * (ST_TYPE)(b))>>ST_BITS)
+#define ST_MULT( a, b ) (((INT32)(ST_TYPE)(a) * (ST_TYPE)(b) + (1<<(ST_BITS-1)))>>ST_BITS) // rounded (as MPEG3A_ms)
 // Precalc tables for ST_BITS = 14
 MPA_TAB static const ST_TYPE tan_pos0[ MAX_POS1 ] = {
    0x0000, 0x0D86, 0x176C, 0x2000, 0x2893, 0x3279, 0x4000
@@ -1105,7 +1109,8 @@ static int MPEG3_antialias( MPA_STREAM *mps, MPEGAUD_FRACT_TYPE *xr,
    }
    else sblim = sb_max-1;
 
-   MPEGSUBB_antialias( xr, sblim );
+   if( MPEGSUB_mac ) MPEGSUBB_antialias_mac( xr, sblim ); // V4 MAC (mpegsub.c)
+   else MPEGSUBB_antialias( xr, sblim );
 
    return MPEGDEC_ERR_NONE;
 

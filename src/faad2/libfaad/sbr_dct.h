@@ -52,6 +52,18 @@ void qmf_ana_slot_080(const real_t *x, qmf_t *Xrow, const float *tab, int kx, fl
 extern const long qmf_s32_080_nconsts;
 extern const float qmf_s32_080_consts[];
 void qmf_synth32_slot_080(const qmf_t *pX, real_t *ring, const float *ws, real_t *out);
+/* V4 cores from 12969 on ($DFF3EA > 12900): the old FPU's 3-operand forms and e8-e23 are
+ * gone (no trap, wrong results), so the kernels of sbr_dct-080.s exist a second time for
+ * the new FPU: sbr_dct-v12.s, made from it by fpu12.py. Same tables, same results. */
+void qmf_dct2x_v12(const qmf_t *pX, real_t *ring, const float *tab, float *scratch, real_t *out);
+void qmf_ana_slot_v12(const real_t *x, qmf_t *Xrow, const float *tab, int kx, float *scratch);
+void qmf_synth32_slot_v12(const qmf_t *pX, real_t *ring, const float *ws, real_t *out);
+extern int faad_080_v12;            /* -1 until faad_080_detect() */
+int faad_080_detect(void);
+#define FAAD_V12 (faad_080_v12 < 0 ? faad_080_detect() : faad_080_v12)
+#define qmf_dct2x_080(a, b, c, d, e) (FAAD_V12 ? qmf_dct2x_v12(a, b, c, d, e) : (qmf_dct2x_080)(a, b, c, d, e))
+#define qmf_ana_slot_080(a, b, c, d, e) (FAAD_V12 ? qmf_ana_slot_v12(a, b, c, d, e) : (qmf_ana_slot_080)(a, b, c, d, e))
+#define qmf_synth32_slot_080(a, b, c, d) (FAAD_V12 ? qmf_synth32_slot_v12(a, b, c, d) : (qmf_synth32_slot_080)(a, b, c, d))
 
 #endif
 

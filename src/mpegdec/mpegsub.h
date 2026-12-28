@@ -51,6 +51,10 @@ typedef struct {
    // #4 Begin
    MPEGTAB_DEW_TYPE scaled_dewindow[ MPA_HANNING_SIZE ];
    INT32 scaled_shift;
+   // V4 MAC word-mode window (MPEGSUBB_window_mac): [p] row j = 32 words, the row's 16
+   // scaled_dewindow values twice, rotated by p (0, 1), so every start reads aligned longs;
+   // + 1 row of slack (the kernel loads one tap pair past the last row)
+   INT16 macw_dew[ 2 ][ ( MPA_SBLIMIT + 1 ) * 32 ];
    INT32 scale_percent;
    // #4 End
    INT16 b_offset[ MPA_MAX_CHANNELS ];
@@ -60,6 +64,10 @@ typedef struct {
    INT16 w_width;
    INT16 pcm_count;
 } MPEGSUB;
+
+// Set by the first MPEGSUB_open (mpegsub.c):
+extern int MPEGDEC_v12; // 1 on V4 cores from 12969 on (no 64-bit AMMX)
+extern int MPEGSUB_mac; // 1: MAC window, dct32 and alias reduction (the cores of MPEGDEC_v12)
 
 
 int MPEGSUB_reset( MPEGSUB *mpegsub );

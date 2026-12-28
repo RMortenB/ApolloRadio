@@ -28,6 +28,7 @@
                XDEF     _HUFFA_quads
                XDEF     _MPEG3A_dequant
                XDEF     _MPEG3A_ms
+               XREF     _MPEGDEC_v12
                XDEF     _MPEG3A_side_info
                XDEF     _MPEG3A_scale1
 
@@ -180,13 +181,16 @@ _HUFFA_quads
 ; with preflag / scale / subblock gain), as mpeg3dec.c's C loops with t = gk - 2k:
 ;    pow4/pre = the tables + (t & 3) * 8192 entries,
 ;    shift = 13 - 14 - ((t - 385) >> 2), clamped to <= 32 (32 or more gives 0),
-;    xr = sign(is) * (pow4[|is|] >> (shift + (MPT_pow_4_3[|is|] & $ff)))
-; then zeros more samples of 0. Returns the new xr.
-; shift >= 0 (nearly always): pre[v] = pow4[v] >> exp[v] is precomputed, and
-; pre[v] >> shift is the same value, so one load per sample. Signs without
-; branches: m = v >> 15, |v| = (v ^ m) - m, and the 16-bit result likewise.
-; shift < 0 (global gain above about 210): the exact two-table loop, where
-; asr.l acts mod 64 like the C code's shift.
+;    xr = sign(is) * round(pow4[|is|] / 2^(shift + (MPT_pow_4_3[|is|] & $ff)))
+; (rounded half up on the magnitude; MPEGA truncated toward zero), then zeros more
+; samples of 0. Returns the new xr.
+; shift >= 0 (nearly always): pre[v] = pow4[v] >> (exp[v] - 1) (unsigned, one bit
+; more than the result needs) is precomputed; floors of power-of-2 divisions nest, so
+; (pre[v] + 2^shift) >> (shift + 1) is exactly the rounded value: one load, add and
+; shift per sample. Signs without branches: m = v >> 15, |v| = (v ^ m) - m, and the
+; 16-bit result likewise.
+; shift < 0 (global gain above about 210): the exact two-table loop, rounded when
+; exp + shift >= 1; below that asr.l acts mod 64 like the C code's shift.
 ;------------------------------------------------------------------------------
 _MPEG3A_dequant
                movem.l  d2-d7/a2-a6,-(sp)
@@ -225,6 +229,10 @@ _MPEG3A_dequant
                lea      (a1,d0.l*2),a5       ; end of the band in xr
                tst.w    d6
                bmi.w    .slow
+               moveq.l  #1,d1
+               lsl.l    d6,d1                ; 2^shift (0 for shift 32)
+               movea.l  d1,a4                ; rounding term (a4: slow path only)
+               addq.l   #1,d6                ; shift + 1
                lsr.l    #1,d0
                bcc.s    .feven
                move.w   (a0)+,d0             ; odd count: one sample first
@@ -233,7 +241,8 @@ _MPEG3A_dequant
                eor.w    d1,d0
                sub.w    d1,d0
                move.l   (a6,d0.w*4),d2
-               asr.l    d6,d2
+               add.l    a4,d2
+               lsr.l    d6,d2
                eor.w    d1,d2
                sub.w    d1,d2
                move.w   d2,(a1)+
@@ -253,8 +262,10 @@ _MPEG3A_dequant
                sub.w    d4,d3
                move.l   (a6,d0.w*4),d2
                move.l   (a6,d3.w*4),d5
-               asr.l    d6,d2
-               asr.l    d6,d5
+               add.l    a4,d2
+               add.l    a4,d5
+               lsr.l    d6,d2
+               lsr.l    d6,d5
                eor.w    d1,d2
                eor.w    d4,d5
                sub.w    d1,d2
@@ -278,7 +289,16 @@ _MPEG3A_dequant
 .s1            move.l   (a4,d0.w*4),d1
                move.b   3(a3,d0.w*4),d2
                add.b    d6,d2
-               asr.l    d2,d1
+               ble.s    .s3                  ; exp + shift <= 0: no rounding bit
+               moveq.l  #-1,d3
+               add.b    d2,d3
+               moveq.l  #1,d4
+               lsl.l    d3,d4
+               add.l    d4,d1                ; + 2^(exp + shift - 1)
+               lsr.l    d2,d1
+               bra.s    .s4
+.s3            asr.l    d2,d1
+.s4
                tst.w    -2(a0)
                bpl.s    .s2
                neg.l    d1
@@ -307,17 +327,22 @@ _MPEG3A_dequant
 
 ;------------------------------------------------------------------------------
 ; void MPEG3A_ms( INT16 *x0 a0, INT16 *x1 a1, ULONG n d0 )
-; MS stereo: x0' = ((INT16)(x0+x1) * 11585) >> 14, x1' = ((INT16)(x0-x1) * 11585) >> 14
-; AMMX: v*11585>>14 = v*46340>>16 = v + ((v*-19196)>>16), exactly (pmulh is
-; the floor of the high word). 4 samples per step, the rest (n & 3) in integer.
+; MS stereo: x0' = ((INT16)(x0+x1) * 11585 + 8192) >> 14, x1' likewise with (INT16)(x0-x1)
+; (rounded; MPEGA truncated). AMMX: v*11585>>14 = v*46340>>16 = v + ((v*-19196)>>16)
+; (pmulh is the floor of the high word), and the rounding bit is bit 15 of the low
+; word (pmull): low < 0 gives a -1 mask, subtracted. 4 samples per step, the rest
+; (n & 3) in integer.
 ;------------------------------------------------------------------------------
 _MPEG3A_ms
                movem.l  d2-d7/a2,-(sp)
+               tst.l    _MPEGDEC_v12         ; core 12969+: no 64-bit AMMX (mpegsub.c)
+               bne.s    .xv12
                move.l   d0,d7
                lsr.l    #2,d7                ; quads
                beq.s    .xtail
                lea      ms_k,a2
                load     (a2),e8              ; 4 x -19196
+               load     8(a2),e9             ; 0
 .xq
                load     (a0),e0              ; l
                load     (a1),e1              ; r
@@ -325,14 +350,22 @@ _MPEG3A_ms
                psubw    e1,e0,e3             ; d = l - r
                pmulh    e8,e2,e4
                pmulh    e8,e3,e5
+               pmull    e8,e2,e6             ; low words: bit 15 = rounding bit
+               pmull    e8,e3,e7
                paddw    e2,e4,e4
                paddw    e3,e5,e5
+               pcmpgtw  e6,e9,e6             ; 0 > low: -1
+               pcmpgtw  e7,e9,e7
+               psubw    e6,e4,e4
+               psubw    e7,e5,e5
                store    e4,(a0)+
                store    e5,(a1)+
                subq.l   #1,d7
                bne.s    .xq
 .xtail
                and.l    #3,d0
+.xv12
+               tst.l    d0
                beq.s    .xend
                bsr.s    ms_int_loop
 .xend
@@ -346,6 +379,7 @@ _MPEG3A_ms
 ms_int_loop
                move.w   #11585,d6
                moveq.l  #14,d5
+               move.l   #8192,d4             ; rounding
 .il
                move.w   (a0),d1
                move.w   (a1),d2
@@ -354,6 +388,8 @@ ms_int_loop
                sub.w    d2,d1                ; (INT16)(l - r)
                muls.w   d6,d3
                muls.w   d6,d1
+               add.l    d4,d3
+               add.l    d4,d1
                asr.l    d5,d3
                asr.l    d5,d1
                move.w   d3,(a0)+
@@ -642,3 +678,4 @@ sf_runs
                section  .data,data
                cnop     0,8
 ms_k           dc.w     -19196,-19196,-19196,-19196
+               dc.w     0,0,0,0

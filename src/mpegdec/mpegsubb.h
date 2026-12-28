@@ -49,5 +49,10 @@ void MPEGSUBB_window_band( INT16 *out_filter R(a0), INT16 *out_sample R(a1), INT
                            INT16 buffer_offset R(d0), INT16 w_begin R(d1), INT16 w_width R(d2),
                            INT16 freq_div R(d3), INT32 dew_shift R(d4) );
 void MPEGSUBB_antialias( INT16 *xr R(a0), INT16 sblimit R(d0) );
+/* V4 MAC kernels (cores from 12969 on; word mode works from 12894d) */
+void MPEGSUBB_filter_band_mac( INT16 *band R(a0), INT16 *out_0 R(a1), INT16 *out_1 R(a2) );
+void MPEGSUBB_antialias_mac( INT16 *xr R(a0), INT16 sblimit R(d0) );
+void MPEGSUBB_window_mac( INT16 *out_filter R(a0), INT16 *out_sample R(a1), INT16 *macw_dew R(a2),
+                          INT16 shift R(d1) );
 #undef R
 #endif /* MPEGSUBB_H */

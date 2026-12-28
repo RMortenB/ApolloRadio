@@ -172,6 +172,16 @@ static const real_t dct4_64_tab[] = {
     COEF_CONST(0.897167563438416), COEF_CONST(0.949727773666382)
 };
 
+/* ApolloRadio: which FPU kernels to call (see sbr_dct.h) */
+#include <exec/execbase.h>
+extern struct ExecBase *SysBase;
+int faad_080_v12 = -1;
+int faad_080_detect(void)
+{   /* 68080 (AttnFlags bit 10) with core revision word $DFF3EA > 12900; the V2 reads 0 */
+    faad_080_v12 = (SysBase->AttnFlags & (1 << 10)) && *(volatile unsigned short *)0xDFF3EA > 12900;
+    return faad_080_v12;
+}
+
 typedef union { float f; int32_t l; } dct4_080_t;
 
 static uint8_t rev5(uint8_t x)

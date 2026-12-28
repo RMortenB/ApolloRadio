@@ -45,5 +45,10 @@
 #define R(r) __asm(#r)
 void MPEGIMDA_hybrid( INT16 *in R(a0), INT16 *out R(a1), INT16 *prev R(a2),
                       INT16 block_type R(d0), INT16 mixed R(d1), INT16 sb_max R(d2) );
+// V4 cores from 12969 on (MPEGIMDA-v12.s): 8 subbands at a time on the 128-bit AMMX
+// registers. Same results; prevblk has another layout there, so a decoder uses one of the
+// two for its whole life (MPEGDEC_v12, mpegsub.c).
+void MPEGIMDA_hybrid_v12( INT16 *in R(a0), INT16 *out R(a1), INT16 *prev R(a2),
+                          INT16 block_type R(d0), INT16 mixed R(d1), INT16 sb_max R(d2) );
 #undef R
 #endif /* MPEGIMDA_H */

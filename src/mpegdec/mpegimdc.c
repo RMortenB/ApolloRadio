@@ -45,6 +45,7 @@
 #include "mpegaud.h"
 #include "mpegimdc.h"
 #include "mpegimda.h"
+#include "mpegsub.h" // MPEGDEC_v12
 #include <math.h>
 
 
@@ -58,7 +59,8 @@ int MPEGIMDCT_hybrid( MPEGIMDCT *mpegimdct, MPEGAUD_FRACT_TYPE *in,
    Return 0 if Ok
 */
 {
-   MPEGIMDA_hybrid( in, out, mpegimdct->prevblk[ ch ], block_type, mixed, sb_max );
+   if( MPEGDEC_v12 ) MPEGIMDA_hybrid_v12( in, out, mpegimdct->prevblk[ ch ], block_type, mixed, sb_max );
+   else MPEGIMDA_hybrid( in, out, mpegimdct->prevblk[ ch ], block_type, mixed, sb_max );
 
    return 0;
 

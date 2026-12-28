@@ -940,7 +940,76 @@ static void ps_data_decode(ps_info *ps)
 
 }
 
+/* ApolloRadio: ps_decorrelate's filter loop runs one subband over all time slots, with
+ * what doesn't change in a subband taken out of the loop (which filter bank, the
+ * coefficients, the delay line addresses). Same arithmetic as the loop it replaces.
+ * Pointers are to floats (re, im). */
+static void ps_delay_080(const real_t *in, real_t *out, const real_t *G, real_t *dl,
+                         uint8_t *pidx, int D, int cnt)
+{   /* QMF subbands above the all-pass ones: a delay of D slots, then the transient gain */
+    int idx = *pidx;
+    do {
+        real_t *d = dl + idx * 128;
+        real_t re = d[0], im = d[1], g = G[0];
+        d[0] = in[0]; d[1] = in[1];
+        out[0] = MUL_R(g, re); out[1] = MUL_R(g, im);
+        in += 128; out += 128; G += 34;
+        if (++idx >= D) idx = 0;
+    } while (--cnt);
+    *pidx = idx;
+}
+
+/* The all-pass chain in 68080 asm (ps_dec-080.s, made by gen_ps_080.py; ps_dec-v12.s is the
+ * same for V4 cores from 12969 on, see sbr_dct.h): two adjacent subbands of one filter bank
+ * at a time, their FPU operations scheduled together, or one. The kernels leave out the
+ * transient gain, which is applied to their output here. */
+#include "sbr_dct.h"
+void ps_allpass2_080(const long *ctx);
+void ps_allpass1_080(const long *ctx);
+void ps_allpass2_v12(const long *ctx);
+void ps_allpass1_v12(const long *ctx);
+typedef struct { int valid, hyb, sb; const real_t *G; real_t c[22]; } ps_pend_t;
+/* subbands sb (and sb + 1 if ns is 2); c: 11 constants per subband; Ga/Gb: their gain columns */
+static void ps_allpass_run(ps_info *ps, int ns, int hyb, int sb, const real_t *c,
+                           const real_t *Ga, const real_t *Gb,
+                           qmf_t X_left[38][64], qmf_t X_right[38][64],
+                           qmf_t X_hybrid_left[32][32], qmf_t X_hybrid_right[32][32], int n0, int cnt)
+{
+    long ctx[16];
+    real_t *out;
+    const int stride = hyb ? 64 : 128;
+    int k, n;
+    if (hyb) {
+        ctx[0] = (long)&X_hybrid_left[n0][sb][0]; out = &X_hybrid_right[n0][sb][0];
+        ctx[2] = (long)&ps->delay_SubQmf[0][sb][0]; ctx[3] = (long)&ps->delay_SubQmf_ser[0][0][sb][0];
+        ctx[4] = (long)&ps->delay_SubQmf_ser[1][0][sb][0]; ctx[5] = (long)&ps->delay_SubQmf_ser[2][0][sb][0];
+    } else {
+        ctx[0] = (long)&X_left[n0][sb][0]; out = &X_right[n0][sb][0];
+        ctx[2] = (long)&ps->delay_Qmf[0][sb][0]; ctx[3] = (long)&ps->delay_Qmf_ser[0][0][sb][0];
+        ctx[4] = (long)&ps->delay_Qmf_ser[1][0][sb][0]; ctx[5] = (long)&ps->delay_Qmf_ser[2][0][sb][0];
+    }
+    ctx[1] = (long)out; ctx[6] = (long)c; ctx[7] = stride * sizeof(real_t); ctx[8] = ps->saved_delay;
+    for (k = 0; k < NO_ALLPASS_LINKS; k++) {
+        ctx[9 + k] = ps->delay_buf_index_ser[k]; ctx[12 + k] = ps->num_sample_delay_ser[k];
+    }
+    ctx[15] = cnt;
+    if (FAAD_V12) { if (ns == 2) ps_allpass2_v12(ctx); else ps_allpass1_v12(ctx); }
+    else          { if (ns == 2) ps_allpass2_080(ctx); else ps_allpass1_080(ctx); }
+    for (k = 0; k < ns; k++) {      /* duck if a past transient is found */
+        real_t *o = out + 2 * k;
+        const real_t *G = k ? Gb : Ga;
+        for (n = cnt; n; n--) {
+            real_t g = G[0];
+            o[0] = MUL_R(g, o[0]); o[1] = MUL_R(g, o[1]);
+            o += stride; G += 34;
+        }
+    }
+}
+
 /* decorrelate the mono signal using an allpass filter */
+/* ApolloRadio: not inlined into ps_decode. With it inlined, the m68k gcc 6.5 dies there
+ * (internal compiler error in schedule_region, at sched-rgn.c:3213). */
+__attribute__((noinline))
 static void ps_decorrelate(ps_info *ps, qmf_t X_left[38][64], qmf_t X_right[38][64],
                            qmf_t X_hybrid_left[32][32], qmf_t X_hybrid_right[32][32])
 {
@@ -952,7 +1021,6 @@ static void ps_decorrelate(ps_info *ps, qmf_t X_left[38][64], qmf_t X_right[38][
     real_t P_SmoothPeakDecayDiffNrg, nrg;
     real_t P[32][34];
     real_t G_TransientRatio[32][34] = {{0}};
-    complex_t inputLeft;
 
     /* chose hybrid filterbank: 20 or 34 band case */
     if (ps->use34hybrid_bands)
@@ -973,31 +1041,21 @@ static void ps_decorrelate(ps_info *ps, qmf_t X_left[38][64], qmf_t X_right[38][
 
     /* calculate the energy in each parameter band b(k) */
     for (gr = 0; gr < ps->num_groups; gr++)
-    {
-        /* select the parameter index b(k) to which this group belongs */
+    {   /* ApolloRadio: the same sums, with the array choice and the addresses out of the slot loop */
+        const int hyb = gr < ps->num_hybrid_groups;
+        const int n0 = ps->border_position[0], cnt = ps->border_position[ps->num_env] - n0;
+        const int stride = hyb ? 64 : 128;
         bk = (~NEGATE_IPD_MASK) & ps->map_group2bk[gr];
-
-        /* select the upper subband border for this group */
-        maxsb = (gr < ps->num_hybrid_groups) ? ps->group_border[gr]+1 : ps->group_border[gr+1];
-
-        for (sb = ps->group_border[gr]; sb < maxsb; sb++)
+        maxsb = hyb ? ps->group_border[gr]+1 : ps->group_border[gr+1];
+        for (sb = ps->group_border[gr]; cnt > 0 && sb < maxsb; sb++)
         {
-            for (n = ps->border_position[0]; n < ps->border_position[ps->num_env]; n++)
-            {
-
-                /* input from hybrid subbands or QMF subbands */
-                if (gr < ps->num_hybrid_groups)
-                {
-                    RE(inputLeft) = QMF_RE(X_hybrid_left[n][sb]);
-                    IM(inputLeft) = QMF_IM(X_hybrid_left[n][sb]);
-                } else {
-                    RE(inputLeft) = QMF_RE(X_left[n][sb]);
-                    IM(inputLeft) = QMF_IM(X_left[n][sb]);
-                }
-
-                /* accumulate energy */
-                P[n][bk] += MUL_R(RE(inputLeft),RE(inputLeft)) + MUL_R(IM(inputLeft),IM(inputLeft));
-            }
+            const real_t *in = hyb ? &X_hybrid_left[n0][sb][0] : &X_left[n0][sb][0];
+            real_t *p = &P[n0][bk];
+            int c = cnt;
+            do {
+                p[0] += MUL_R(in[0], in[0]) + MUL_R(in[1], in[1]);
+                in += stride; p += 34;
+            } while (--c);
         }
     }
 
@@ -1032,205 +1090,65 @@ static void ps_decorrelate(ps_info *ps, qmf_t X_left[38][64], qmf_t X_right[38][
         }
     }
 
+
     /* apply stereo decorrelation filter to the signal */
-    for (gr = 0; gr < ps->num_groups; gr++)
     {
-        if (gr < ps->num_hybrid_groups)
-            maxsb = ps->group_border[gr] + 1;
-        else
-            maxsb = ps->group_border[gr + 1];
-
-        /* QMF channel */
-        for (sb = ps->group_border[gr]; sb < maxsb; sb++)
+        const int n0 = ps->border_position[0];
+        const int cnt = ps->border_position[ps->num_env] - n0;
+        const complex_t (*Qsub)[NO_ALLPASS_LINKS] = ps->use34hybrid_bands ? Q_Fract_allpass_SubQmf34 : Q_Fract_allpass_SubQmf20;
+        ps_pend_t pend;
+        pend.valid = 0;
+        for (gr = 0; cnt > 0 && gr < ps->num_groups; gr++)
         {
-            real_t g_DecaySlope;
-            real_t g_DecaySlope_filt[NO_ALLPASS_LINKS];
-
-            /* g_DecaySlope: [0..1] */
-            if (gr < ps->num_hybrid_groups || sb <= ps->decay_cutoff)
+            const int hyb = gr < ps->num_hybrid_groups;
+            const real_t *G = &G_TransientRatio[n0][(~NEGATE_IPD_MASK) & ps->map_group2bk[gr]];
+            maxsb = hyb ? ps->group_border[gr] + 1 : ps->group_border[gr + 1];
+            for (sb = ps->group_border[gr]; sb < maxsb; sb++)
             {
-                g_DecaySlope = FRAC_CONST(1.0);
-            } else {
-                int8_t decay = ps->decay_cutoff - sb;
-                if (decay <= -20 /* -1/DECAY_SLOPE */)
+                if (!hyb && sb > ps->nr_allpass_bands)
                 {
-                    g_DecaySlope = 0;
+                    ps_delay_080(&X_left[n0][sb][0], &X_right[n0][sb][0], G, &ps->delay_Qmf[0][sb][0],
+                                 &ps->delay_buf_index_delay[sb], ps->delay_D[sb], cnt);
                 } else {
-                    /* decay(int)*decay_slope(frac) = g_DecaySlope(frac) */
-                    g_DecaySlope = FRAC_CONST(1.0) + DECAY_SLOPE * decay;
-                }
-            }
-
-            /* calculate g_DecaySlope_filt for every n multiplied by filter_a[n] */
-            for (n = 0; n < NO_ALLPASS_LINKS; n++)
-            {
-                g_DecaySlope_filt[n] = MUL_F(g_DecaySlope, filter_a[n]);
-            }
-
-            /* set delay indices */
-            temp_delay = ps->saved_delay;
-            for (n = 0; n < NO_ALLPASS_LINKS; n++)
-                temp_delay_ser[n] = ps->delay_buf_index_ser[n];
-
-            for (n = ps->border_position[0]; n < ps->border_position[ps->num_env]; n++)
-            {
-                complex_t tmp, tmp0, R0;
-                uint8_t m;
-
-                if (gr < ps->num_hybrid_groups)
-                {
-                    /* hybrid filterbank input */
-                    RE(inputLeft) = QMF_RE(X_hybrid_left[n][sb]);
-                    IM(inputLeft) = QMF_IM(X_hybrid_left[n][sb]);
-                } else {
-                    /* QMF filterbank input */
-                    RE(inputLeft) = QMF_RE(X_left[n][sb]);
-                    IM(inputLeft) = QMF_IM(X_left[n][sb]);
-                }
-
-                if (sb > ps->nr_allpass_bands && gr >= ps->num_hybrid_groups)
-                {
-                    /* delay */
-
-                    /* never hybrid subbands here, always QMF subbands */
-                    RE(tmp) = RE(ps->delay_Qmf[ps->delay_buf_index_delay[sb]][sb]);
-                    IM(tmp) = IM(ps->delay_Qmf[ps->delay_buf_index_delay[sb]][sb]);
-                    RE(R0) = RE(tmp);
-                    IM(R0) = IM(tmp);
-                    RE(ps->delay_Qmf[ps->delay_buf_index_delay[sb]][sb]) = RE(inputLeft);
-                    IM(ps->delay_Qmf[ps->delay_buf_index_delay[sb]][sb]) = IM(inputLeft);
-                } else {
-                    /* allpass filter */
-                    complex_t Phi_Fract;
-
-                    /* fetch parameters */
-                    if (gr < ps->num_hybrid_groups)
+                    real_t g_DecaySlope = FRAC_CONST(1.0), gf[NO_ALLPASS_LINKS];
+                    if (!hyb && sb > ps->decay_cutoff)
                     {
-                        /* select data from the hybrid subbands */
-                        RE(tmp0) = RE(ps->delay_SubQmf[temp_delay][sb]);
-                        IM(tmp0) = IM(ps->delay_SubQmf[temp_delay][sb]);
-
-                        RE(ps->delay_SubQmf[temp_delay][sb]) = RE(inputLeft);
-                        IM(ps->delay_SubQmf[temp_delay][sb]) = IM(inputLeft);
-
-                        RE(Phi_Fract) = RE(Phi_Fract_SubQmf[sb]);
-                        IM(Phi_Fract) = IM(Phi_Fract_SubQmf[sb]);
-                    } else {
-                        /* select data from the QMF subbands */
-                        RE(tmp0) = RE(ps->delay_Qmf[temp_delay][sb]);
-                        IM(tmp0) = IM(ps->delay_Qmf[temp_delay][sb]);
-
-                        RE(ps->delay_Qmf[temp_delay][sb]) = RE(inputLeft);
-                        IM(ps->delay_Qmf[temp_delay][sb]) = IM(inputLeft);
-
-                        RE(Phi_Fract) = RE(Phi_Fract_Qmf[sb]);
-                        IM(Phi_Fract) = IM(Phi_Fract_Qmf[sb]);
+                        int8_t decay = ps->decay_cutoff - sb;
+                        g_DecaySlope = (decay <= -20) ? 0 : FRAC_CONST(1.0) + DECAY_SLOPE * decay;
                     }
-
-                    /* z^(-2) * Phi_Fract[k] */
-                    ComplexMult(&RE(tmp), &IM(tmp), RE(tmp0), IM(tmp0), RE(Phi_Fract), IM(Phi_Fract));
-
-                    RE(R0) = RE(tmp);
-                    IM(R0) = IM(tmp);
-                    for (m = 0; m < NO_ALLPASS_LINKS; m++)
-                    {
-                        complex_t Q_Fract_allpass, tmp2;
-
-                        /* fetch parameters */
-                        if (gr < ps->num_hybrid_groups)
-                        {
-                            /* select data from the hybrid subbands */
-                            RE(tmp0) = RE(ps->delay_SubQmf_ser[m][temp_delay_ser[m]][sb]);
-                            IM(tmp0) = IM(ps->delay_SubQmf_ser[m][temp_delay_ser[m]][sb]);
-
-                            if (ps->use34hybrid_bands)
-                            {
-                                RE(Q_Fract_allpass) = RE(Q_Fract_allpass_SubQmf34[sb][m]);
-                                IM(Q_Fract_allpass) = IM(Q_Fract_allpass_SubQmf34[sb][m]);
-                            } else {
-                                RE(Q_Fract_allpass) = RE(Q_Fract_allpass_SubQmf20[sb][m]);
-                                IM(Q_Fract_allpass) = IM(Q_Fract_allpass_SubQmf20[sb][m]);
-                            }
+                    for (n = 0; n < NO_ALLPASS_LINKS; n++)
+                        gf[n] = MUL_F(g_DecaySlope, filter_a[n]);
+                    {   /* pair it with a neighbour in the same filter bank if there is one waiting */
+                        const real_t *phi = hyb ? &Phi_Fract_SubQmf[sb][0] : &Phi_Fract_Qmf[sb][0];
+                        const real_t *q = hyb ? &Qsub[sb][0][0] : &Q_Fract_allpass_Qmf[sb][0][0];
+                        const int pair = pend.valid && pend.hyb == hyb ? sb - pend.sb : 0;
+                        real_t *c = (pair == 1) ? pend.c + 11 : pend.c;
+                        if (pair == -1) memcpy(pend.c + 11, pend.c, 11 * sizeof(real_t));
+                        else if (pair != 1 && pend.valid)
+                            ps_allpass_run(ps, 1, pend.hyb, pend.sb, pend.c, pend.G, pend.G,
+                                           X_left, X_right, X_hybrid_left, X_hybrid_right, n0, cnt);
+                        c[0] = phi[0]; c[1] = phi[1];
+                        for (n = 0; n < 2 * NO_ALLPASS_LINKS; n++) c[2 + n] = q[n];
+                        for (n = 0; n < NO_ALLPASS_LINKS; n++) c[8 + n] = gf[n];
+                        if (pair == 1 || pair == -1) {
+                            ps_allpass_run(ps, 2, hyb, pair == 1 ? pend.sb : sb, pend.c,
+                                           pair == 1 ? pend.G : G, pair == 1 ? G : pend.G,
+                                           X_left, X_right, X_hybrid_left, X_hybrid_right, n0, cnt);
+                            pend.valid = 0;
                         } else {
-                            /* select data from the QMF subbands */
-                            RE(tmp0) = RE(ps->delay_Qmf_ser[m][temp_delay_ser[m]][sb]);
-                            IM(tmp0) = IM(ps->delay_Qmf_ser[m][temp_delay_ser[m]][sb]);
-
-                            RE(Q_Fract_allpass) = RE(Q_Fract_allpass_Qmf[sb][m]);
-                            IM(Q_Fract_allpass) = IM(Q_Fract_allpass_Qmf[sb][m]);
+                            pend.valid = 1; pend.hyb = hyb; pend.sb = sb; pend.G = G;
                         }
-
-                        /* delay by a fraction */
-                        /* z^(-d(m)) * Q_Fract_allpass[k,m] */
-                        ComplexMult(&RE(tmp), &IM(tmp), RE(tmp0), IM(tmp0), RE(Q_Fract_allpass), IM(Q_Fract_allpass));
-
-                        /* -a(m) * g_DecaySlope[k] */
-                        RE(tmp) += -MUL_F(g_DecaySlope_filt[m], RE(R0));
-                        IM(tmp) += -MUL_F(g_DecaySlope_filt[m], IM(R0));
-
-                        /* -a(m) * g_DecaySlope[k] * Q_Fract_allpass[k,m] * z^(-d(m)) */
-                        RE(tmp2) = RE(R0) + MUL_F(g_DecaySlope_filt[m], RE(tmp));
-                        IM(tmp2) = IM(R0) + MUL_F(g_DecaySlope_filt[m], IM(tmp));
-
-                        /* store sample */
-                        if (gr < ps->num_hybrid_groups)
-                        {
-                            RE(ps->delay_SubQmf_ser[m][temp_delay_ser[m]][sb]) = RE(tmp2);
-                            IM(ps->delay_SubQmf_ser[m][temp_delay_ser[m]][sb]) = IM(tmp2);
-                        } else {
-                            RE(ps->delay_Qmf_ser[m][temp_delay_ser[m]][sb]) = RE(tmp2);
-                            IM(ps->delay_Qmf_ser[m][temp_delay_ser[m]][sb]) = IM(tmp2);
-                        }
-
-                        /* store for next iteration (or as output value if last iteration) */
-                        RE(R0) = RE(tmp);
-                        IM(R0) = IM(tmp);
-                    }
-                }
-
-                /* select b(k) for reading the transient ratio */
-                bk = (~NEGATE_IPD_MASK) & ps->map_group2bk[gr];
-
-                /* duck if a past transient is found */
-                RE(R0) = MUL_R(G_TransientRatio[n][bk], RE(R0));
-                IM(R0) = MUL_R(G_TransientRatio[n][bk], IM(R0));
-
-                if (gr < ps->num_hybrid_groups)
-                {
-                    /* hybrid */
-                    QMF_RE(X_hybrid_right[n][sb]) = RE(R0);
-                    QMF_IM(X_hybrid_right[n][sb]) = IM(R0);
-                } else {
-                    /* QMF */
-                    QMF_RE(X_right[n][sb]) = RE(R0);
-                    QMF_IM(X_right[n][sb]) = IM(R0);
-                }
-
-                /* Update delay buffer index */
-                if (++temp_delay >= 2)
-                {
-                    temp_delay = 0;
-                }
-
-                /* update delay indices */
-                if (sb > ps->nr_allpass_bands && gr >= ps->num_hybrid_groups)
-                {
-                    /* delay_D depends on the samplerate, it can hold the values 14 and 1 */
-                    if (++ps->delay_buf_index_delay[sb] >= ps->delay_D[sb])
-                    {
-                        ps->delay_buf_index_delay[sb] = 0;
-                    }
-                }
-
-                for (m = 0; m < NO_ALLPASS_LINKS; m++)
-                {
-                    if (++temp_delay_ser[m] >= ps->num_sample_delay_ser[m])
-                    {
-                        temp_delay_ser[m] = 0;
                     }
                 }
             }
         }
+        if (pend.valid)
+            ps_allpass_run(ps, 1, pend.hyb, pend.sb, pend.c, pend.G, pend.G,
+                           X_left, X_right, X_hybrid_left, X_hybrid_right, n0, cnt);
+        /* the delay indices after cnt slots (the same for every subband) */
+        temp_delay = (ps->saved_delay + cnt) % 2;
+        for (n = 0; n < NO_ALLPASS_LINKS; n++)
+            temp_delay_ser[n] = (ps->delay_buf_index_ser[n] + cnt) % ps->num_sample_delay_ser[n];
     }
 
     /* update delay indices */

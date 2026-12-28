@@ -66,6 +66,8 @@
 #include "mpeg3dec.h"
 #include "mpegdec.h"
 #include "mpegtab.h"
+#include <proto/exec.h>
+#include "mpegsub.h" // MPEGSUB_mac
 
 #define MPEGDEC_BITSTREAM_BUFFER_SIZE 16384 // #6 Now default buffer size
 
@@ -487,6 +489,9 @@ INT32 MPEGDEC_decode_frame( MPEGDEC_STREAM *mpds,
 
    update_info( mpds ); // #19
 
+   // The V4 MAC kernels keep sums in ACC0/ACC1, which a task switch doesn't save: no other
+   // task may run (and use the MAC) while a frame decodes. Interrupts still run.
+   if( MPEGSUB_mac ) Forbid();
    switch( mps->header.layer ) {
       case 1:
          count = MPEG1_decode_frame( mps );
@@ -500,6 +505,7 @@ INT32 MPEGDEC_decode_frame( MPEGDEC_STREAM *mpds,
       default:
          count = 0;
    }
+   if( MPEGSUB_mac ) Permit();
    mps->frame++;
 
    return count;

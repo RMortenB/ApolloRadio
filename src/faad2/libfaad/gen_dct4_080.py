@@ -222,7 +222,33 @@ def ref_synth_slot(pXr, pXi, wr, wi, t, ring):
             ring[base + 127 - (2 * n + 1)] = oi2[31 - n] - oi1[31 - n]
 
 # ---------------------------------------------------------------- scheduler / allocator
-LAT = 6          # fadd/fmul result latency
+LAT = 6          # fadd/fsub result latency (also the "long" latency for register pressure)
+# 68080 FPU (measured on the V4, core 12895): fmul results come after 5
+# cycles, fadd/fsub after 6, and only one FPU result is written back per cycle: an fmul
+# issued the cycle after an fadd would finish with it and stalls 1 cycle. Loads don't
+# use that slot. WB=False schedules with the old model (6 for everything, no conflicts).
+WB = __import__('os').environ.get('GEN_WB', '1') != '0'   # GEN_WB=0: old model
+def lat(v):
+    if v.op == 'ld': return 1
+    if not WB: return LAT
+    return 5 if v.op in ('mul', 'mulm') else 6
+
+def retime(sched):
+    """Cycles of an emitted schedule (program order) under the write-back rule: each op
+    issues after the previous one (stores 2 cycles), when its sources are ready, and
+    one cycle later for every collision with an earlier result."""
+    t = 0; done = {}; wb = set()
+    for c, v in sched:
+        s_ = t
+        for x in v.srcs:
+            if x in done: s_ = max(s_, done[x])
+        if v.op not in ('ld', 'st'):
+            L = 5 if v.op in ('mul', 'mulm') else 6
+            while s_ + L in wb: s_ += 1
+            wb.add(s_ + L); done[v] = s_ + L
+        elif v.op == 'ld': done[v] = s_ + 1
+        t = s_ + (2 if v.op == 'st' else 1)
+    return max([t] + list(done.values()))
 RESERVE = 3      # see schedule()
 WAR = 0          # min cycles between last read of a register and an in-place write to it
 
@@ -235,7 +261,7 @@ def schedule(body, regs, fixed=(), spill=None, order=False, reserve=None):
     for v in ops:
         v.done = False; v.cyc = None
     for v in reversed(ops):
-        cost = 2 if v.op == 'st' else (1 if v.op == 'ld' else LAT)
+        cost = 2 if v.op == 'st' else lat(v)
         v.prio = cost + max([u.prio for u in v.uses], default=0)
     fixedregs = [f.reg for f in fixed]
     free = [r for r in regs if r not in fixedregs]
@@ -244,13 +270,14 @@ def schedule(body, regs, fixed=(), spill=None, order=False, reserve=None):
     for f in fixed: f.done = True; f.cyc = -100
     out = []
     cyc = 0; idle = 0
+    wbused = set()   # cycles in which an FPU result is written back
     pending = [v for v in ops if v.op not in ('ld', 'const')]
     def ready_at(v):
         t = 0
         for s in v.srcs:
             if s.op == 'ld' and not s.done: continue
             if not s.done: return None
-            t = max(t, s.cyc + (1 if s.op == 'ld' else LAT))
+            t = max(t, s.cyc + lat(s))
         return t
     def take():
         free.sort(key=lambda r: lastuse[r])
@@ -270,6 +297,7 @@ def schedule(body, regs, fixed=(), spill=None, order=False, reserve=None):
                 need = len(newld) + 1
                 donate = 1 if any(remaining[s] == 1 and s not in fixed for s in v.srcs) else 0
             if need > len(free) + donate: regblocked = True; continue
+            if WB and v.op != 'st' and cyc + len(newld) + lat(v) in wbused: continue
             # register pressure: ops that load new data must leave RESERVE registers for
             # the ops that consume what is already live
             if newld and idle <= LAT and len(free) + donate - need < R_: continue
@@ -321,6 +349,7 @@ def schedule(body, regs, fixed=(), spill=None, order=False, reserve=None):
         v.done = True; v.cyc = cyc
         out.append((cyc, v))
         if v.op != 'st':
+            wbused.add(cyc + lat(v))
             lastuse[v.reg] = cyc
             if remaining[v] == 0: free.append(v.reg)
         cyc += 2 if v.op == 'st' else 1
@@ -457,7 +486,7 @@ def body_lines(build, fixed_consts=False, spill=None, order=False, reserve=None)
     if sp:
         sys.stderr.write('  %d spill slots\n' % sp[2][0])
         assert spill[1] + 4 * sp[2][0] <= S32_SCRATCH, 'spill area too small'
-    return [I15 + l for l in emit(sch)], cyc
+    return [I15 + l for l in emit(sch)], retime(sch)   # cycles under the write-back rule
 
 def gen_synthesis(A, report, name='qmf_dct2x_080'):
     """qmf_dct2x_080(pX, ring, tab): sbr_qmf_synthesis_64's reorder, both dct4_kernel calls

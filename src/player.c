@@ -37,7 +37,10 @@ struct Device  *TimerBase = NULL;
 #define DEC_BUFSIZE     8192
 #define DECODE_THRESH   (DEC_BUFSIZE * 2)
 #define NET_CHUNK       16384
-#define LEAD_MS         400                   /* decoded audio kept queued */
+/* Decoded audio kept queued. A file operation can keep the player from running for a good
+ * part of a second (disk driver and filesystem run above it), and what isn't queued then is
+ * a dropout. The rings hold 1.4 s (Arne, 48 kHz) and 1.1 s (Paula). */
+#define LEAD_MS         (arne_is_paula() ? 700 : 1000)
 #define POLL_MS         40
 #define CONNECT_TIMEOUT 15000
 #define STALL_TIMEOUT   15000

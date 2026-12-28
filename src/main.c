@@ -33,8 +33,8 @@
 #include "widgets.h"
 
 #define APP_NAME    "ApolloRadio"
-#define APP_VERSION "1.1"
-#define APP_DATE    "30.11.2026"
+#define APP_VERSION "1.2"
+#define APP_DATE    "28.12.2026"
 
 static const char version[] = "$VER: " APP_NAME " " APP_VERSION " (" APP_DATE ")";
 
@@ -377,18 +377,37 @@ static void update_lcd(void)
     SetAttrs(G.lcd, MUIA_Lcd_Line1, (ULONG)G.lcd1, MUIA_Lcd_Line2, (ULONG)G.lcd2,
              MUIA_Lcd_Line3, (ULONG)G.lcd3, MUIA_Lcd_State, lcdState, MUIA_Lcd_Level, level, TAG_DONE);
 
-    /* window and screen titles follow the music */
-    if (cur && G.playing && pi->state == PS_PLAYING) {
-        sprintf(G.winTitle, APP_NAME " - %.150s", ST_NAME(cur));
-        if (pi->title[0])
-            sprintf(G.scrTitle, APP_NAME ": %.120s - %.150s", ST_NAME(cur), pi->title);
-        else
-            sprintf(G.scrTitle, APP_NAME ": %.150s", ST_NAME(cur));
-    } else {
-        str_copy(G.winTitle, APP_NAME, sizeof(G.winTitle));
-        str_copy(G.scrTitle, APP_NAME " " APP_VERSION " - internet radio for the Apollo 68080", sizeof(G.scrTitle));
+    /* Window and screen titles follow the music. They are set only when the
+     * text changes: setting them redraws the window's title bar, and this
+     * runs on every change of the buffer level. */
+    {
+        char wt[sizeof(G.winTitle)], st[sizeof(G.scrTitle)];
+        if (cur && G.playing && pi->state == PS_PLAYING) {
+            sprintf(wt, APP_NAME " - %.150s", ST_NAME(cur));
+            if (pi->title[0])
+                sprintf(st, APP_NAME ": %.120s - %.150s", ST_NAME(cur), pi->title);
+            else
+                sprintf(st, APP_NAME ": %.150s", ST_NAME(cur));
+        } else {
+            str_copy(wt, APP_NAME, sizeof(wt));
+            str_copy(st, APP_NAME " " APP_VERSION " - internet radio for the Apollo 68080", sizeof(st));
+        }
+        if (strcmp(wt, G.winTitle) != 0) {
+            str_copy(G.winTitle, wt, sizeof(G.winTitle));
+            set(G.win, MUIA_Window_Title, (ULONG)G.winTitle);
+            /* MUI 3.8 leaves its own title bar gadgets painted over by the new title */
+            {
+                struct Window *w = NULL;
+                get(G.win, MUIA_Window_Window, &w);
+                if (w)
+                    RefreshWindowFrame(w);
+            }
+        }
+        if (strcmp(st, G.scrTitle) != 0) {
+            str_copy(G.scrTitle, st, sizeof(G.scrTitle));
+            set(G.win, MUIA_Window_ScreenTitle, (ULONG)G.scrTitle);
+        }
     }
-    SetAttrs(G.win, MUIA_Window_Title, (ULONG)G.winTitle, MUIA_Window_ScreenTitle, (ULONG)G.scrTitle, TAG_DONE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -981,9 +1000,12 @@ static BOOL build_gui(LONG vol, LONG sort, LONG page)
         set(miLowpass, MUIA_Menuitem_Enabled, arne_is_paula());   /* Arne needs no filter */
     }
 
+    /* the titles update_lcd() gives a stopped player, so that its first call sets nothing */
+    str_copy(G.winTitle, APP_NAME, sizeof(G.winTitle));
+    str_copy(G.scrTitle, APP_NAME " " APP_VERSION " - internet radio for the Apollo 68080", sizeof(G.scrTitle));
     G.win = MUI_NewObject((STRPTR)MUIC_Window,
-                          MUIA_Window_Title, (ULONG)APP_NAME,
-                          MUIA_Window_ScreenTitle, (ULONG)APP_NAME " " APP_VERSION,
+                          MUIA_Window_Title, (ULONG)G.winTitle,
+                          MUIA_Window_ScreenTitle, (ULONG)G.scrTitle,
                           MUIA_Window_ID, MAKE_ID('M', 'A', 'I', 'N'),
                           MUIA_Window_Width, MUIV_Window_Width_Screen(55),
                           MUIA_Window_Height, MUIV_Window_Height_Screen(70),
